@@ -1,4 +1,12 @@
-"""Sentry AI Agent Tracing (SDK 3.x) for CryptoSwarm."""
+"""Sentry AI Agent Tracing helpers (SDK 3.x) for the CryptoSwarm demo.
+
+Records agent runs (gen_ai.invoke_agent), model calls (gen_ai.chat) and tool
+calls (gen_ai.execute_tool), grouped by gen_ai.conversation.id.
+
+If SENTRY_DSN is set (environment or a local .env file), traces are sent to
+your Sentry project. If it is not set, the demo still runs: tracing is enabled
+with a local no-op transport, so nothing leaves the machine.
+"""
 import json
 import os
 from contextlib import contextmanager
@@ -6,8 +14,17 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import sentry_sdk
+from sentry_sdk.transport import Transport
 
 _INITIALIZED = False
+SENDS_TO_SENTRY = False
+
+
+class _LocalTransport(Transport):
+    """Drops events locally when no SENTRY_DSN is configured."""
+
+    def capture_envelope(self, envelope):  # noqa: D401
+        return None
 
 
 def _load_dsn() -> str:
@@ -22,27 +39,30 @@ def _load_dsn() -> str:
     return ""
 
 
-def init_sentry(environment: str = "production") -> bool:
-    global _INITIALIZED
+def init_sentry(environment: str = "demo") -> bool:
+    global _INITIALIZED, SENDS_TO_SENTRY
     if _INITIALIZED:
         return True
     dsn = _load_dsn()
-    if not dsn:
-        return False
-    sentry_sdk.init(
-        dsn=dsn,
+    common = dict(
         traces_sample_rate=1.0,
-        release="cryptoswarm@2.1.0",
+        release="cryptoswarm-sentry-demo@1.0.0",
         environment=environment,
         data_collection={"gen_ai": {"inputs": True, "outputs": True}},
     )
+    if dsn:
+        sentry_sdk.init(dsn=dsn, **common)
+        SENDS_TO_SENTRY = True
+    else:
+        sentry_sdk.init(transport=_LocalTransport(), **common)
+        SENDS_TO_SENTRY = False
     _INITIALIZED = True
     return True
 
 
 def normalize_model(raw_model: str) -> str:
-    """Strip OpenRouter vendor prefix (e.g. openai/gpt-4.1-mini -> gpt-4.1-mini) so Sentry resolves model pricing."""
-    m = str(raw_model or "gpt-4.1-mini").strip()
+    """Strip a vendor prefix (e.g. openai/gpt-4.1-mini -> gpt-4.1-mini) so Sentry resolves model pricing."""
+    m = str(raw_model or "sample-model").strip()
     if "/" in m:
         return m.split("/", 1)[1]
     return m
@@ -71,7 +91,7 @@ def trace_agent_run(
             "gen_ai.operation.name": "invoke_agent",
             "gen_ai.agent.name": agent_name,
             "gen_ai.conversation.id": conversation_id,
-            "gen_ai.pipeline.name": "cryptoswarm-fresh-commit-auditor",
+            "gen_ai.pipeline.name": "cryptoswarm-demo",
         }
         if extra_attrs:
             for k, v in extra_attrs.items():
@@ -117,7 +137,7 @@ def record_chat_span(
     temperature: float = 0.1,
     max_tokens: int = 1200,
 ):
-    """Wrap an LLM completion call in a Sentry 3.x gen_ai.chat span and record real token usage."""
+    """Wrap a model call in a Sentry gen_ai.chat span and record token usage."""
     init_sentry()
     model_id = normalize_model(raw_model)
     provider = _provider_from_model(raw_model)
@@ -160,4 +180,3 @@ def record_chat_span(
 
 def flush(timeout: float = 10.0) -> None:
     sentry_sdk.flush(timeout=timeout)
-

@@ -1,180 +1,125 @@
-"""Live before/after Sentry Agent Tracing demo for the DEV Sentry Agent Tracing Challenge."""
-import json, os, time, urllib.request, urllib.error
-from pathlib import Path
+"""Before/after Sentry Agent Tracing demo for the DEV x Sentry Agent Tracing Challenge.
+
+Runs entirely on built-in sample tasks with mocked model and tool responses.
+No API keys, network access or private data are needed. If SENTRY_DSN is set,
+the traces are also sent to your Sentry project.
+"""
+import json
+import time
+import urllib.error
+
 import sentry_tracing
 
-CS = Path(__file__).resolve().parent
-
-def _load_env():
-    out = {}
-    ef = CS / ".env"
-    if ef.exists():
-        for line in ef.read_text(encoding="utf-8", errors="ignore").splitlines():
-            if "=" in line and not line.strip().startswith("#"):
-                k, v = line.split("=", 1)
-                out[k.strip()] = v.strip().strip('"').strip("'")
-    return out
-
-ENV = _load_env()
-OR_KEY = os.environ.get("OPENROUTER_API_KEY") or ENV.get("OPENROUTER_API_KEY", "")
-GH_TOK = os.environ.get("GITHUB_TOKEN") or ENV.get("GITHUB_TOKEN", "")
-
+# Generic tool descriptions for the demo only.
 TOOLS_DEF = [
-    {"name": "fetch_github_commit", "description": "Fetch changed Solidity files and diff for a GitHub commit"},
-    {"name": "fetch_github_source", "description": "Fetch full Solidity source file at commit SHA"},
-    {"name": "filter_production_solidity", "description": "Filter out test/mock files and trim bloated diffs"},
-    {"name": "check_budget_guard", "description": "Check remaining $1.00/day autonomous LLM budget"},
+    {"name": "load_sample_task", "description": "Load a sample task"},
+    {"name": "read_sample_source", "description": "Read sample source for a task"},
+    {"name": "prepare_sample_input", "description": "Prepare the sample input for review"},
 ]
 
-SYSTEM_PROMPT = (
-    "You are CryptoSwarm, an autonomous smart-contract security auditor. "
-    "Analyze the Solidity commit diff and return compact JSON: "
-    '{"verdict":"clean|candidate","severity":"None|Low|Medium|High|Critical","title":"...","summary":"..."}'
-)
+# Placeholder instruction. The real agent instructions are not part of this demo.
+SYSTEM_PROMPT = "You are a demo assistant. Review the sample task and reply with a short JSON verdict."
 
-def openrouter_chat(model: str, system_prompt: str, user_prompt: str, max_tokens: int = 500, temperature: float = 0.1):
-    payload = json.dumps({
-        "model": model,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        "max_tokens": max_tokens,
-        "temperature": temperature,
-        "response_format": {"type": "json_object"},
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        "https://openrouter.ai/api/v1/chat/completions",
-        data=payload,
-        headers={
-            "Authorization": f"Bearer {OR_KEY}",
-            "Content-Type": "application/json",
-            "HTTP-Referer": "https://theevaproject.com",
-            "X-Title": "CryptoSwarm Sentry Agent Tracing",
-        },
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=45) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    choice = (data.get("choices") or [{}])[0]
+SAMPLE_TASKS = [
+    {
+        "id": "sample-001",
+        "title": "Review a sample code change",
+        "body": "Sample change: update a greeting message and add a small helper function.",
+    },
+    {
+        "id": "sample-002",
+        "title": "Summarize a sample pull request",
+        "body": "Sample pull request: fix a typo in the documentation and add one test.",
+    },
+]
+
+
+def mock_model_call(model: str, prompt: str, latency: float, prompt_tokens: int, completion_tokens: int):
+    """Stand-in for a real model call. Returns a fixed sample answer and sample usage."""
+    time.sleep(latency)
     return {
-        "id": data.get("id", ""),
-        "model": data.get("model", model),
-        "content": (choice.get("message") or {}).get("content", ""),
-        "finish_reason": choice.get("finish_reason", "stop"),
-        "usage": data.get("usage") or {},
+        "id": "sample-response",
+        "model": model,
+        "content": json.dumps({"verdict": "sample", "summary": "Sample review completed."}),
+        "finish_reason": "stop",
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+        },
     }
 
-def gh_get(url: str):
-    headers = {"Accept": "application/vnd.github+json", "User-Agent": "CryptoSwarm-Sentry-Demo"}
-    if GH_TOK:
-        headers["Authorization"] = f"Bearer {GH_TOK}"
-    req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=20) as r:
-        return r.status, r.read().decode("utf-8", errors="replace")
 
-# Pick a real audited commit from memory/audited_commits.json
-ac = json.loads((CS / "memory" / "audited_commits.json").read_text(encoding="utf-8"))
-sample_sha, sample_rec = None, None
-for sha, rec in ac.get("audited", {}).items():
-    if isinstance(rec, dict) and rec.get("repo") and rec.get("files"):
-        sample_sha, sample_rec = sha, rec
-        break
+def run_before(task):
+    agent = "CryptoSwarm Demo Agent v1 (Before Fix)"
+    conv = "conv_cryptoswarm_demo_before_v1"
+    t0 = time.time()
+    with sentry_tracing.trace_agent_run(agent, conv, {"cryptoswarm.stage": "before_fix", "cryptoswarm.task": task["id"]}):
+        with sentry_tracing.trace_tool("load_sample_task", agent, conv, {"task": task["id"]}) as sp:
+            sp.set_attribute("gen_ai.tool.call.result", json.dumps({"loaded": True}))
 
-repo = sample_rec["repo"]
-program = sample_rec.get("program", "DeFi Protocol")
-first_file = sample_rec["files"][0]
+        # Simulated broken tool call: the sample source path does not exist (HTTP 404).
+        try:
+            with sentry_tracing.trace_tool("read_sample_source", agent, conv, {"task": task["id"], "path": "samples/missing.txt"}):
+                raise urllib.error.HTTPError("https://example.invalid/samples/missing.txt", 404, "Not Found", None, None)
+        except urllib.error.HTTPError as e:
+            print(f"  [Before Fix] Captured broken tool call: HTTP {e.code}")
 
-# Fetch real commit diff once so both runs analyze real production Solidity
-_, raw_commit = gh_get(f"https://api.github.com/repos/{repo}/commits/{sample_sha}")
-cdata = json.loads(raw_commit)
-files = cdata.get("files") or []
-full_diff = "\n\n".join(f"--- {f.get('filename')}\n{f.get('patch','')}" for f in files)
-sol_files = [f for f in files if str(f.get("filename","")).endswith(".sol") and "test" not in str(f.get("filename","")).lower()]
-trimmed_diff = "\n\n".join(f"--- {f.get('filename')}\n{(f.get('patch') or '')[:1800]}" for f in sol_files[:3]) or full_diff[:1800]
+        prompt = f"Task: {task['title']}\n{task['body']}\n(Sample input, unprepared.)"
+        result = sentry_tracing.record_chat_span(
+            raw_model="openai/gpt-4.1",
+            agent_name=agent,
+            conversation_id=conv,
+            system_prompt=SYSTEM_PROMPT,
+            user_prompt=prompt,
+            call_fn=lambda: mock_model_call("openai/gpt-4.1", prompt, 0.6, 3100, 120),
+            tools=TOOLS_DEF,
+        )
+    usage = result.get("usage", {})
+    print(f"  [Before Fix] model={result.get('model')} | latency={time.time() - t0:.2f}s | "
+          f"in={usage.get('prompt_tokens')} out={usage.get('completion_tokens')}")
 
-print(f"DEMO COMMIT: {program} | {repo} @ {sample_sha[:10]} | raw_diff={len(full_diff)} chars | trimmed={len(trimmed_diff)} chars")
 
-# === TRACE 1: BEFORE FIX (v1 naive single-pass + broken 404 tool call + bloated prompt on gpt-4.1) ===
-t0 = time.time()
-with sentry_tracing.trace_agent_run(
-    agent_name="CryptoSwarm Auditor v1 (Before Fix)",
-    conversation_id="conv_cryptoswarm_before_v1",
-    extra_attrs={"cryptoswarm.stage": "before_fix", "cryptoswarm.repo": repo, "cryptoswarm.sha": sample_sha[:10]},
-) as ag1:
-    with sentry_tracing.trace_tool(
-        "fetch_github_commit", "CryptoSwarm Auditor v1 (Before Fix)", "conv_cryptoswarm_before_v1",
-        arguments={"repo": repo, "sha": sample_sha[:10]},
-    ) as sp:
-        sp.set_attribute("gen_ai.tool.call.result", json.dumps({"files_count": len(files), "raw_chars": len(full_diff)}))
+def run_after(task):
+    agent = "CryptoSwarm Demo Agent v2 (After Fix)"
+    conv = "conv_cryptoswarm_demo_after_v2"
+    t0 = time.time()
+    with sentry_tracing.trace_agent_run(agent, conv, {"cryptoswarm.stage": "after_fix", "cryptoswarm.task": task["id"]}):
+        with sentry_tracing.trace_tool("load_sample_task", agent, conv, {"task": task["id"]}) as sp:
+            sp.set_attribute("gen_ai.tool.call.result", json.dumps({"loaded": True}))
 
-    # Real broken tool call: naive v1 tried fetching raw file at a moved/deleted path without checking file status
-    try:
-        with sentry_tracing.trace_tool(
-            "fetch_github_source", "CryptoSwarm Auditor v1 (Before Fix)", "conv_cryptoswarm_before_v1",
-            arguments={"repo": repo, "sha": sample_sha[:10], "path": "contracts/deprecated/LegacyVault.sol"},
-        ) as sp:
-            gh_get(f"https://raw.githubusercontent.com/{repo}/{sample_sha}/contracts/deprecated/LegacyVault.sol")
-    except urllib.error.HTTPError as e:
-        print(f"  [Before Fix] Captured broken tool call error in Sentry: HTTP {e.code}")
+        with sentry_tracing.trace_tool("read_sample_source", agent, conv, {"task": task["id"], "path": "samples/example.txt"}) as sp:
+            sp.set_attribute("gen_ai.tool.call.result", json.dumps({"found": True}))
 
-    # Bloated prompt sent straight to expensive gpt-4.1 (unfiltered diff + repeated context)
-    bloated_prompt = (
-        f"Program: {program}\nRepo: {repo}\nCommit: {sample_sha}\n"
-        f"NOTE: Full raw commit including tests, mocks, lockfiles, and unclipped diffs:\n\n"
-        + (full_diff[:14000] if len(full_diff) > 3000 else (full_diff + "\n\n# Unfiltered repo metadata:\n" + json.dumps(cdata.get("stats", {})) + "\n" + raw_commit[:8000]))
-    )
-    r1 = sentry_tracing.record_chat_span(
-        raw_model="openai/gpt-4.1",
-        agent_name="CryptoSwarm Auditor v1 (Before Fix)",
-        conversation_id="conv_cryptoswarm_before_v1",
-        system_prompt=SYSTEM_PROMPT,
-        user_prompt=bloated_prompt,
-        call_fn=lambda: openrouter_chat("openai/gpt-4.1", SYSTEM_PROMPT, bloated_prompt, max_tokens=500, temperature=0.1),
-        tools=TOOLS_DEF,
-    )
-dt1 = round(time.time() - t0, 2)
-u1 = r1.get("usage", {})
-print(f"  [Before Fix] model={r1.get('model')} | latency={dt1}s | in={u1.get('prompt_tokens')} out={u1.get('completion_tokens')} total={u1.get('total_tokens')}")
+        with sentry_tracing.trace_tool("prepare_sample_input", agent, conv, {"task": task["id"]}) as sp:
+            sp.set_attribute("gen_ai.tool.call.result", json.dumps({"prepared": True}))
 
-# === TRACE 2: AFTER FIX (v2 404-guarded tool + production Solidity filter + gpt-4.1-mini triage) ===
-t1 = time.time()
-with sentry_tracing.trace_agent_run(
-    agent_name="CryptoSwarm Auditor v2 (After Fix)",
-    conversation_id="conv_cryptoswarm_after_v2",
-    extra_attrs={"cryptoswarm.stage": "after_fix", "cryptoswarm.repo": repo, "cryptoswarm.sha": sample_sha[:10]},
-) as ag2:
-    with sentry_tracing.trace_tool(
-        "fetch_github_commit", "CryptoSwarm Auditor v2 (After Fix)", "conv_cryptoswarm_after_v2",
-        arguments={"repo": repo, "sha": sample_sha[:10]},
-    ) as sp:
-        sp.set_attribute("gen_ai.tool.call.result", json.dumps({"files_count": len(files), "prod_sol_files": len(sol_files)}))
+        prompt = f"Task: {task['title']}\n{task['body']}"
+        result = sentry_tracing.record_chat_span(
+            raw_model="openai/gpt-4.1-mini",
+            agent_name=agent,
+            conversation_id=conv,
+            system_prompt=SYSTEM_PROMPT,
+            user_prompt=prompt,
+            call_fn=lambda: mock_model_call("openai/gpt-4.1-mini", prompt, 0.1, 1200, 100),
+            tools=TOOLS_DEF,
+        )
+    usage = result.get("usage", {})
+    print(f"  [After Fix]  model={result.get('model')} | latency={time.time() - t0:.2f}s | "
+          f"in={usage.get('prompt_tokens')} out={usage.get('completion_tokens')}")
 
-    with sentry_tracing.trace_tool(
-        "filter_production_solidity", "CryptoSwarm Auditor v2 (After Fix)", "conv_cryptoswarm_after_v2",
-        arguments={"raw_chars": len(full_diff), "exclude_tests": True, "max_chars_per_file": 1800},
-    ) as sp:
-        sp.set_attribute("gen_ai.tool.call.result", json.dumps({"trimmed_chars": len(trimmed_diff), "skipped_deleted_files": True}))
 
-    with sentry_tracing.trace_tool(
-        "check_budget_guard", "CryptoSwarm Auditor v2 (After Fix)", "conv_cryptoswarm_after_v2",
-        arguments={"daily_cap_usd": 1.00, "tier": "triage_mini"},
-    ) as sp:
-        sp.set_attribute("gen_ai.tool.call.result", json.dumps({"allowed": True, "selected_model": "gpt-4.1-mini"}))
+def main():
+    sentry_tracing.init_sentry()
+    mode = "sending traces to Sentry" if sentry_tracing.SENDS_TO_SENTRY else "local mode (no SENTRY_DSN, nothing is sent)"
+    print(f"CryptoSwarm Sentry Agent Tracing demo - {mode}")
+    print(f"Sample task: {SAMPLE_TASKS[0]['id']} - {SAMPLE_TASKS[0]['title']}")
+    run_before(SAMPLE_TASKS[0])
+    print(f"Sample task: {SAMPLE_TASKS[1]['id']} - {SAMPLE_TASKS[1]['title']}")
+    run_after(SAMPLE_TASKS[1])
+    sentry_tracing.flush(timeout=15)
+    print("Demo finished. Open Sentry > Explore > Agents to inspect the traces (if SENTRY_DSN was set).")
 
-    clean_prompt = f"Program: {program}\nRepo: {repo}\nCommit: {sample_sha[:10]}\nProduction Solidity diff:\n\n{trimmed_diff}"
-    r2 = sentry_tracing.record_chat_span(
-        raw_model="openai/gpt-4.1-mini",
-        agent_name="CryptoSwarm Auditor v2 (After Fix)",
-        conversation_id="conv_cryptoswarm_after_v2",
-        system_prompt=SYSTEM_PROMPT,
-        user_prompt=clean_prompt,
-        call_fn=lambda: openrouter_chat("openai/gpt-4.1-mini", SYSTEM_PROMPT, clean_prompt, max_tokens=350, temperature=0.1),
-        tools=TOOLS_DEF,
-    )
-dt2 = round(time.time() - t1, 2)
-u2 = r2.get("usage", {})
-print(f"  [After Fix]  model={r2.get('model')} | latency={dt2}s | in={u2.get('prompt_tokens')} out={u2.get('completion_tokens')} total={u2.get('total_tokens')}")
 
-sentry_tracing.flush(timeout=15)
-print("FLUSHED ALL TRACES TO SENTRY SUCCESSFULLY!")
+if __name__ == "__main__":
+    main()
